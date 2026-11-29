@@ -204,8 +204,7 @@ fun SystemMetricsGrid(s: SystemSnapshot) {
             badge = if (s.batteryLevel >= 0) "${s.batteryLevel}%" else "—",
             progress = if (s.batteryLevel >= 0) (s.batteryLevel / 100f).coerceIn(0f, 1f) else 0f,
             subtitle = String.format(
-                "Ток: %.0f мА • %.1f°C • %s
-RAM: %.1f / %.1f ГБ",
+                "Ток: %.0f мА • %.1f°C • %s\nRAM: %.1f / %.1f ГБ",
                 s.batteryCurrentMa,
                 s.batteryTempC,
                 if (s.isCharging) "Зарядка" else if (s.isPowerSave) "Эконом" else "От батареи",
