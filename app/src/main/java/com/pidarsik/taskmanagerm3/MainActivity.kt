@@ -21,7 +21,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -51,7 +54,15 @@ class MainActivity : ComponentActivity() {
 fun TaskManagerScreen(engine: SystemMonitorEngine) {
     val context = LocalContext.current
     var snapshot by remember { mutableStateOf(engine.collectSystemSnapshot()) }
-    var apps by remember { mutableStateOf(engine.collectAppsInfo()) }
+    var apps by remember { mutableStateOf<List<AppTaskInfo>>(emptyList()) }
+    var isLoadingApps by remember { mutableStateOf(true) }
+    val scope = rememberCoroutineScope()
+
+    LaunchedEffect(Unit) {
+        val loaded = withContext(Dispatchers.IO) { engine.collectAppsInfo() }
+        apps = loaded
+        isLoadingApps = false
+    }
     var hasUsagePerm by remember { mutableStateOf(engine.hasUsageStatsPermission()) }
     var autoRefresh by remember { mutableStateOf(true) }
     var showClosedApps by remember { mutableStateOf(false) }
@@ -169,8 +180,12 @@ fun TaskManagerScreen(engine: SystemMonitorEngine) {
                     }
                     IconButton(onClick = {
                         snapshot = engine.collectSystemSnapshot()
-                        apps = engine.collectAppsInfo()
                         hasUsagePerm = engine.hasUsageStatsPermission()
+                        scope.launch {
+                            isLoadingApps = true
+                            apps = withContext(Dispatchers.IO) { engine.collectAppsInfo() }
+                            isLoadingApps = false
+                        }
                     }) {
                         Icon(Icons.Rounded.Refresh, contentDescription = "Обновить")
                     }
@@ -250,6 +265,19 @@ fun TaskManagerScreen(engine: SystemMonitorEngine) {
                         onClick = { showClosedApps = !showClosedApps },
                         label = { Text(if (showClosedApps) "Скрыть закрытые" else "Показать закрытые") }
                     )
+                }
+            }
+
+            if (isLoadingApps && apps.isEmpty()) {
+                item {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 24.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        CircularProgressIndicator()
+                    }
                 }
             }
 

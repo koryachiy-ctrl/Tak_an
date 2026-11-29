@@ -20,7 +20,7 @@ import kotlin.math.min
 
 enum class AppRunState(val label: String, val sortOrder: Int) {
     OPEN("Открыто", 0),
-    BACKGROUND("В фоне", 1),
+    BACKGROUND("В фоне / Недавние", 1),
     CLOSED("Закрыто", 2)
 }
 
@@ -303,7 +303,7 @@ class SystemMonitorEngine(private val context: Context) {
 
             val detectedState = stateMap[pkg.packageName] ?: when {
                 pkg.packageName == context.packageName -> AppRunState.OPEN
-                lastUsed > 0L && (now - lastUsed) < 25L * 60L * 1000L -> AppRunState.BACKGROUND
+                lastUsed > 0L && (now - lastUsed) < 24L * 60L * 60L * 1000L -> AppRunState.BACKGROUND
                 else -> AppRunState.CLOSED
             }
 
