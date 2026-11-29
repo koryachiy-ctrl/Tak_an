@@ -2,6 +2,7 @@ package com.pidarsik.taskmanagerm3
 
 import android.app.ActivityManager
 import android.app.AppOpsManager
+import android.app.usage.UsageEvents
 import android.app.usage.UsageStatsManager
 import android.content.Context
 import android.content.Intent
@@ -16,6 +17,12 @@ import java.io.File
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
+
+enum class AppRunState(val label: String, val sortOrder: Int) {
+    OPEN("Открыто", 0),
+    BACKGROUND("В фоне", 1),
+    CLOSED("Закрыто", 2)
+}
 
 data class SystemSnapshot(
     val cpuPercent: Float,
@@ -42,7 +49,8 @@ data class AppTaskInfo(
     val cpuLoadScore: Int,
     val gpuLoadLabel: String,
     val foregroundMinutes: Long,
-    val isSystem: Boolean
+    val isSystem: Boolean,
+    val runState: AppRunState
 )
 
 class SystemMonitorEngine(private val context: Context) {
@@ -155,7 +163,6 @@ class SystemMonitorEngine(private val context: Context) {
     }
 
     private fun readGpuUsage(): Pair<Float?, String> {
-        // Adreno GPU sysfs
         try {
             val adreno = File("/sys/class/kgsl/kgsl-3d0/gpubusy")
             if (adreno.canRead()) {
@@ -171,7 +178,6 @@ class SystemMonitorEngine(private val context: Context) {
             }
         } catch (_: Exception) {}
 
-        // Mali GPU sysfs
         val maliPaths = listOf(
             "/sys/class/misc/mali0/device/utilization",
             "/sys/kernel/gpu/gpu_busy"
@@ -192,26 +198,100 @@ class SystemMonitorEngine(private val context: Context) {
         return null to "Закрыто SELinux"
     }
 
+    private fun detectRunningStates(hasUsagePerm: Boolean): Map<String, AppRunState> {
+        val stateMap = mutableMapOf<String, AppRunState>()
+        val now = System.currentTimeMillis()
+
+        // 1. Проверяем активные процессы через ActivityManager (свой и доступные)
+        try {
+            val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+            am?.runningAppProcesses?.forEach { proc ->
+                val isFg = proc.importance <= ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND_SERVICE
+                val st = if (proc.importance <= ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND) {
+                    AppRunState.OPEN
+                } else {
+                    AppRunState.BACKGROUND
+                }
+                proc.pkgList?.forEach { pkg ->
+                    val cur = stateMap[pkg]
+                    if (cur == null || st.sortOrder < cur.sortOrder) {
+                        stateMap[pkg] = if (isFg) st else AppRunState.BACKGROUND
+                    }
+                }
+            }
+        } catch (_: Exception) {}
+
+        if (!hasUsagePerm) return stateMap
+
+        // 2. Анализируем события UsageEvents за последние 30 минут
+        try {
+            val usm = context.getSystemService(Context.USAGE_STATS_SERVICE) as? UsageStatsManager ?: return stateMap
+            val events = usm.queryEvents(now - 30L * 60L * 1000L, now)
+            val ev = UsageEvents.Event()
+            val lastEventType = mutableMapOf<String, Int>()
+            val lastEventTime = mutableMapOf<String, Long>()
+
+            while (events.hasNextEvent()) {
+                events.getNextEvent(ev)
+                val pkg = ev.packageName ?: continue
+                val t = ev.eventType
+                if (t == UsageEvents.Event.ACTIVITY_RESUMED ||
+                    t == UsageEvents.Event.ACTIVITY_PAUSED ||
+                    t == UsageEvents.Event.ACTIVITY_STOPPED ||
+                    t == UsageEvents.Event.FOREGROUND_SERVICE_START ||
+                    t == UsageEvents.Event.FOREGROUND_SERVICE_STOP
+                ) {
+                    lastEventType[pkg] = t
+                    lastEventTime[pkg] = ev.timeStamp
+                }
+            }
+
+            for ((pkg, t) in lastEventType) {
+                val ageMs = now - (lastEventTime[pkg] ?: 0L)
+                val detected = when {
+                    t == UsageEvents.Event.ACTIVITY_RESUMED && ageMs < 15L * 60L * 1000L -> AppRunState.OPEN
+                    t == UsageEvents.Event.FOREGROUND_SERVICE_START -> AppRunState.BACKGROUND
+                    ageMs < 20L * 60L * 1000L -> AppRunState.BACKGROUND
+                    else -> AppRunState.CLOSED
+                }
+                val cur = stateMap[pkg]
+                if (cur == null || detected.sortOrder < cur.sortOrder) {
+                    stateMap[pkg] = detected
+                }
+            }
+        } catch (_: Exception) {}
+
+        return stateMap
+    }
+
     fun collectAppsInfo(): List<AppTaskInfo> {
         val pm = context.packageManager
         val usageMap = mutableMapOf<String, Long>()
+        val lastUsedMap = mutableMapOf<String, Long>()
         var totalFgMs = 0L
+        val hasPerm = hasUsageStatsPermission()
+        val now = System.currentTimeMillis()
 
-        if (hasUsageStatsPermission()) {
+        if (hasPerm) {
             val usm = context.getSystemService(Context.USAGE_STATS_SERVICE) as? UsageStatsManager
-            val end = System.currentTimeMillis()
-            val start = end - 24L * 60L * 60L * 1000L
-            val stats = usm?.queryUsageStats(UsageStatsManager.INTERVAL_DAILY, start, end).orEmpty()
+            val stats = usm?.queryUsageStats(
+                UsageStatsManager.INTERVAL_DAILY,
+                now - 24L * 60L * 60L * 1000L,
+                now
+            ).orEmpty()
             for (s in stats) {
                 val fg = s.totalTimeInForeground
                 if (fg > 0L) {
-                    val prev = usageMap[s.packageName] ?: 0L
-                    usageMap[s.packageName] = prev + fg
+                    usageMap[s.packageName] = (usageMap[s.packageName] ?: 0L) + fg
                     totalFgMs += fg
+                }
+                if (s.lastTimeUsed > (lastUsedMap[s.packageName] ?: 0L)) {
+                    lastUsedMap[s.packageName] = s.lastTimeUsed
                 }
             }
         }
 
+        val stateMap = detectRunningStates(hasPerm)
         val packages = pm.getInstalledPackages(PackageManager.GET_META_DATA)
         val result = mutableListOf<AppTaskInfo>()
 
@@ -219,14 +299,26 @@ class SystemMonitorEngine(private val context: Context) {
             val appInfo = pkg.applicationInfo ?: continue
             val isSystem = (appInfo.flags and ApplicationInfo.FLAG_SYSTEM) != 0
             val fgMs = usageMap[pkg.packageName] ?: 0L
-            if (isSystem && fgMs <= 0L) continue
+            val lastUsed = lastUsedMap[pkg.packageName] ?: 0L
+
+            val detectedState = stateMap[pkg.packageName] ?: when {
+                pkg.packageName == context.packageName -> AppRunState.OPEN
+                lastUsed > 0L && (now - lastUsed) < 25L * 60L * 1000L -> AppRunState.BACKGROUND
+                else -> AppRunState.CLOSED
+            }
+
+            if (isSystem && detectedState == AppRunState.CLOSED && fgMs <= 0L) continue
 
             val name = appInfo.loadLabel(pm).toString()
             val ver = pkg.versionName ?: "1.0"
             val (catName, desc, gpuHint, baseCpu) = describeCategory(appInfo)
             val fgMin = fgMs / 60000L
             val batShare = if (totalFgMs > 0L) (fgMs.toFloat() / totalFgMs) * 100f else 0f
-            val cpuScore = min(100, baseCpu + (batShare * 1.4f).toInt())
+            val cpuScore = if (detectedState == AppRunState.CLOSED) {
+                0
+            } else {
+                min(100, baseCpu + (batShare * 1.4f).toInt())
+            }
 
             result.add(
                 AppTaskInfo(
@@ -237,16 +329,17 @@ class SystemMonitorEngine(private val context: Context) {
                     description = desc,
                     batteryPercentShare = batShare,
                     cpuLoadScore = cpuScore,
-                    gpuLoadLabel = gpuHint,
+                    gpuLoadLabel = if (detectedState == AppRunState.CLOSED) "0% (спит)" else gpuHint,
                     foregroundMinutes = fgMin,
-                    isSystem = isSystem
+                    isSystem = isSystem,
+                    runState = detectedState
                 )
             )
         }
 
         return result.sortedWith(
-            compareByDescending<AppTaskInfo> { it.batteryPercentShare }
-                .thenByDescending { it.cpuLoadScore }
+            compareBy<AppTaskInfo> { it.runState.sortOrder }
+                .thenByDescending { it.batteryPercentShare }
                 .thenBy { it.name.lowercase() }
         )
     }

@@ -54,6 +54,9 @@ fun TaskManagerScreen(engine: SystemMonitorEngine) {
     var apps by remember { mutableStateOf(engine.collectAppsInfo()) }
     var hasUsagePerm by remember { mutableStateOf(engine.hasUsageStatsPermission()) }
     var autoRefresh by remember { mutableStateOf(true) }
+    var showClosedApps by remember { mutableStateOf(false) }
+    var showSystemApps by remember { mutableStateOf(false) }
+    var showSettingsDialog by remember { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
 
     LaunchedEffect(autoRefresh) {
@@ -64,11 +67,87 @@ fun TaskManagerScreen(engine: SystemMonitorEngine) {
         }
     }
 
-    val filteredApps = remember(apps, searchQuery) {
+    val filteredApps = remember(apps, searchQuery, showClosedApps, showSystemApps) {
         val q = searchQuery.trim().lowercase()
-        if (q.isEmpty()) apps else apps.filter {
-            it.name.lowercase().contains(q) || it.packageName.lowercase().contains(q)
+        apps.filter { app ->
+            val stateOk = showClosedApps || app.runState != AppRunState.CLOSED
+            val sysOk = showSystemApps || !app.isSystem
+            val queryOk = q.isEmpty() ||
+                app.name.lowercase().contains(q) ||
+                app.packageName.lowercase().contains(q)
+            stateOk && sysOk && queryOk
         }
+    }
+
+    val activeCount = remember(apps, showSystemApps) {
+        apps.count { (showSystemApps || !it.isSystem) && it.runState != AppRunState.CLOSED }
+    }
+
+    if (showSettingsDialog) {
+        AlertDialog(
+            onDismissRequest = { showSettingsDialog = false },
+            title = { Text("Настройки диспетчера", fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text("Показывать закрытые приложения", fontWeight = FontWeight.Medium)
+                            Text(
+                                "Если выключено — видны только открытые и работающие в фоне",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = showClosedApps,
+                            onCheckedChange = { showClosedApps = it }
+                        )
+                    }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text("Показывать системные", fontWeight = FontWeight.Medium)
+                            Text(
+                                "Системные пакеты Android",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = showSystemApps,
+                            onCheckedChange = { showSystemApps = it }
+                        )
+                    }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text("Автообновление (1с)", fontWeight = FontWeight.Medium)
+                            Text(
+                                "Обновлять CPU, GPU и батарею каждую секунду",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = autoRefresh,
+                            onCheckedChange = { autoRefresh = it }
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                Button(onClick = { showSettingsDialog = false }) {
+                    Text("Готово")
+                }
+            }
+        )
     }
 
     Scaffold(
@@ -78,26 +157,16 @@ fun TaskManagerScreen(engine: SystemMonitorEngine) {
                     Column {
                         Text("Диспетчер задач", fontWeight = FontWeight.Bold)
                         Text(
-                            "Material 3 • @pidar_sik × gemini🍄",
+                            "Активных: $activeCount • @pidar_sik × gemini🍄",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
                 },
                 actions = {
-                    FilterChip(
-                        selected = autoRefresh,
-                        onClick = { autoRefresh = !autoRefresh },
-                        label = { Text(if (autoRefresh) "Авто 1с" else "Пауза") },
-                        leadingIcon = {
-                            Icon(
-                                if (autoRefresh) Icons.Rounded.Sync else Icons.Rounded.Pause,
-                                contentDescription = null,
-                                modifier = Modifier.size(16.dp)
-                            )
-                        },
-                        modifier = Modifier.padding(end = 4.dp)
-                    )
+                    IconButton(onClick = { showSettingsDialog = true }) {
+                        Icon(Icons.Rounded.Settings, contentDescription = "Настройки")
+                    }
                     IconButton(onClick = {
                         snapshot = engine.collectSystemSnapshot()
                         apps = engine.collectAppsInfo()
@@ -133,7 +202,7 @@ fun TaskManagerScreen(engine: SystemMonitorEngine) {
                             )
                             Spacer(Modifier.height(4.dp))
                             Text(
-                                "Без него Android скрывает точный расход батареи и время работы других приложений.",
+                                "Без него Android скрывает, какие программы сейчас открыты или работают в фоне.",
                                 style = MaterialTheme.typography.bodySmall
                             )
                             Spacer(Modifier.height(8.dp))
@@ -164,12 +233,24 @@ fun TaskManagerScreen(engine: SystemMonitorEngine) {
             }
 
             item {
-                Text(
-                    "Приложения (${filteredApps.size})",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Bold,
-                    color = MaterialTheme.colorScheme.primary
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        if (showClosedApps) "Все приложения (${filteredApps.size})"
+                        else "Открытые и в фоне (${filteredApps.size})",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.weight(1f)
+                    )
+                    FilterChip(
+                        selected = showClosedApps,
+                        onClick = { showClosedApps = !showClosedApps },
+                        label = { Text(if (showClosedApps) "Скрыть закрытые" else "Показать закрытые") }
+                    )
+                }
             }
 
             items(filteredApps, key = { it.packageName }) { app ->
@@ -255,6 +336,17 @@ fun MetricCard(title: String, badge: String, progress: Float, subtitle: String) 
 
 @Composable
 fun AppTaskCard(app: AppTaskInfo, onOpenSettings: () -> Unit) {
+    val badgeColor = when (app.runState) {
+        AppRunState.OPEN -> MaterialTheme.colorScheme.primaryContainer
+        AppRunState.BACKGROUND -> MaterialTheme.colorScheme.tertiaryContainer
+        AppRunState.CLOSED -> MaterialTheme.colorScheme.surfaceContainerHigh
+    }
+    val badgeText = when (app.runState) {
+        AppRunState.OPEN -> MaterialTheme.colorScheme.onPrimaryContainer
+        AppRunState.BACKGROUND -> MaterialTheme.colorScheme.onTertiaryContainer
+        AppRunState.CLOSED -> MaterialTheme.colorScheme.onSurfaceVariant
+    }
+
     ElevatedCard(
         shape = RoundedCornerShape(20.dp),
         modifier = Modifier.fillMaxWidth()
@@ -271,6 +363,18 @@ fun AppTaskCard(app: AppTaskInfo, onOpenSettings: () -> Unit) {
                         "${app.categoryName} • ${app.packageName}",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Surface(
+                    color = badgeColor,
+                    shape = RoundedCornerShape(10.dp)
+                ) {
+                    Text(
+                        app.runState.label,
+                        color = badgeText,
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
                     )
                 }
                 TextButton(onClick = onOpenSettings) {
