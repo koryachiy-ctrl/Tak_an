@@ -14,6 +14,7 @@ import android.os.Build
 import android.os.PowerManager
 import android.os.Process
 import java.io.File
+import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
@@ -50,7 +51,17 @@ data class AppTaskInfo(
     val gpuLoadLabel: String,
     val foregroundMinutes: Long,
     val isSystem: Boolean,
-    val runState: AppRunState
+    val runState: AppRunState,
+    val heavyScore: Int
+)
+
+data class SystemDiagnostics(
+    val isBatteryHot: Boolean,
+    val batteryHeatTitle: String,
+    val batteryHeatReason: String,
+    val isLagRisk: Boolean,
+    val lagTitle: String,
+    val lagReason: String
 )
 
 class SystemMonitorEngine(private val context: Context) {
@@ -76,6 +87,119 @@ class SystemMonitorEngine(private val context: Context) {
             )
         }
         return mode == AppOpsManager.MODE_ALLOWED
+    }
+
+    fun closeAppBackground(packageName: String): Boolean {
+        return try {
+            val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+                ?: return false
+            am.killBackgroundProcesses(packageName)
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun buildDiagnostics(snapshot: SystemSnapshot, apps: List<AppTaskInfo>): SystemDiagnostics {
+        val activeUserApps = apps.filter {
+            !it.isSystem && it.packageName != context.packageName && it.runState != AppRunState.CLOSED
+        }
+        val topActiveNames = activeUserApps.take(2).joinToString(", ") { it.name }
+
+        val tempText = String.format(Locale.US, "%.1f°C", snapshot.batteryTempC)
+        val heatCauses = mutableListOf<String>()
+        if (snapshot.isCharging) heatCauses.add("идёт зарядка")
+        if (snapshot.cpuPercent >= 55f) {
+            heatCauses.add("высокая нагрузка CPU (${snapshot.cpuPercent.toInt()}%)")
+        }
+        if (activeUserApps.any { it.categoryName == "Игра" || it.categoryName == "Видео" || it.categoryName == "Навигация / Карты" }) {
+            heatCauses.add("тяжёлые активные задачи")
+        }
+        if (topActiveNames.isNotEmpty() && snapshot.batteryTempC >= 36f) {
+            heatCauses.add("активны: $topActiveNames")
+        }
+
+        val isHot = snapshot.batteryTempC >= 37.5f
+        val heatTitle = when {
+            snapshot.batteryTempC >= 41f -> "Сильный нагрев батареи ($tempText)"
+            snapshot.batteryTempC >= 37.5f -> "Батарея нагревается ($tempText)"
+            else -> "Температура батареи в норме ($tempText)"
+        }
+        val heatReason = when {
+            isHot && heatCauses.isNotEmpty() ->
+                "Причина: ${heatCauses.joinToString("; ")}. Закройте тяжёлые приложения или снимите с зарядки."
+            isHot ->
+                "Повышенная температура корпуса или экрана. Дайте устройству остыть и уменьшите яркость."
+            snapshot.isCharging ->
+                "Идёт зарядка без перегрева. Тяжёлые игры во время зарядки ускорят нагрев."
+            else ->
+                "Перегрева нет; текущие фоновые задачи не перегружают аккумулятор."
+        }
+
+        val ramPercent = if (snapshot.ramTotalGb > 0f) {
+            ((snapshot.ramUsedGb / snapshot.ramTotalGb) * 100f).toInt()
+        } else {
+            0
+        }
+        val lagCauses = mutableListOf<String>()
+        if (ramPercent >= 82) {
+            lagCauses.add("занято $ramPercent% ОЗУ (мало свободной памяти)")
+        }
+        if (snapshot.batteryTempC >= 40f) {
+            lagCauses.add("термо-троттлинг процессора при $tempText")
+        }
+        if (snapshot.cpuPercent >= 70f) {
+            lagCauses.add("загружен CPU (${snapshot.cpuPercent.toInt()}%)")
+        }
+        if (activeUserApps.size >= 8) {
+            lagCauses.add("${activeUserApps.size} активных приложений в фоне")
+        }
+        if (snapshot.isPowerSave) {
+            lagCauses.add("включено энергосбережение (частота CPU урезана)")
+        }
+
+        val isLag = lagCauses.isNotEmpty()
+        val lagTitle = if (isLag) {
+            "Возможны подлагивания системы"
+        } else {
+            "Система работает плавно"
+        }
+        val lagReason = if (isLag) {
+            "Почему тормозит: ${lagCauses.joinToString("; ")}."
+        } else {
+            "ОЗУ занята на $ramPercent%, процессор свободен — критических факторов лагов нет."
+        }
+
+        return SystemDiagnostics(
+            isBatteryHot = isHot,
+            batteryHeatTitle = heatTitle,
+            batteryHeatReason = heatReason,
+            isLagRisk = isLag,
+            lagTitle = lagTitle,
+            lagReason = lagReason
+        )
+    }
+
+    fun getRecommendedToClose(apps: List<AppTaskInfo>, limit: Int = 4): List<AppTaskInfo> {
+        return apps
+            .filter {
+                !it.isSystem &&
+                    it.packageName != context.packageName &&
+                    it.runState != AppRunState.CLOSED &&
+                    it.heavyScore >= 18
+            }
+            .sortedByDescending { it.heavyScore }
+            .take(limit)
+    }
+
+    fun getTop3HungryApps(apps: List<AppTaskInfo>): List<AppTaskInfo> {
+        return apps
+            .filter {
+                it.packageName != context.packageName &&
+                    it.runState != AppRunState.CLOSED
+            }
+            .sortedByDescending { it.heavyScore }
+            .take(3)
     }
 
     fun collectSystemSnapshot(): SystemSnapshot {
@@ -172,7 +296,7 @@ class SystemMonitorEngine(private val context: Context) {
                     val total = parts[1].toFloatOrNull() ?: 0f
                     if (total > 0f) {
                         val pct = min(100f, (busy / total) * 100f)
-                        return pct to String.format("%.1f%% (Adreno)", pct)
+                        return pct to String.format(Locale.US, "%.1f%% (Adreno)", pct)
                     }
                 }
             }
@@ -189,7 +313,7 @@ class SystemMonitorEngine(private val context: Context) {
                     val v = f.readText().trim().replace("%", "").toFloatOrNull()
                     if (v != null) {
                         val pct = min(100f, max(0f, v))
-                        return pct to String.format("%.1f%%", pct)
+                        return pct to String.format(Locale.US, "%.1f%%", pct)
                     }
                 }
             } catch (_: Exception) {}
@@ -202,7 +326,6 @@ class SystemMonitorEngine(private val context: Context) {
         val stateMap = mutableMapOf<String, AppRunState>()
         val now = System.currentTimeMillis()
 
-        // 1. Проверяем активные процессы через ActivityManager (свой и доступные)
         try {
             val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
             am?.runningAppProcesses?.forEach { proc ->
@@ -223,7 +346,6 @@ class SystemMonitorEngine(private val context: Context) {
 
         if (!hasUsagePerm) return stateMap
 
-        // 2. Анализируем события UsageEvents за последние 30 минут
         try {
             val usm = context.getSystemService(Context.USAGE_STATS_SERVICE) as? UsageStatsManager ?: return stateMap
             val events = usm.queryEvents(now - 30L * 60L * 1000L, now)
@@ -319,6 +441,16 @@ class SystemMonitorEngine(private val context: Context) {
             } else {
                 min(100, baseCpu + (batShare * 1.4f).toInt())
             }
+            val stateBonus = when (detectedState) {
+                AppRunState.OPEN -> 30
+                AppRunState.BACKGROUND -> 12
+                AppRunState.CLOSED -> 0
+            }
+            val heavyScore = if (detectedState == AppRunState.CLOSED) {
+                0
+            } else {
+                min(100, (cpuScore * 0.6f + batShare * 0.8f + stateBonus).toInt())
+            }
 
             result.add(
                 AppTaskInfo(
@@ -332,13 +464,15 @@ class SystemMonitorEngine(private val context: Context) {
                     gpuLoadLabel = if (detectedState == AppRunState.CLOSED) "0% (спит)" else gpuHint,
                     foregroundMinutes = fgMin,
                     isSystem = isSystem,
-                    runState = detectedState
+                    runState = detectedState,
+                    heavyScore = heavyScore
                 )
             )
         }
 
         return result.sortedWith(
             compareBy<AppTaskInfo> { it.runState.sortOrder }
+                .thenByDescending { it.heavyScore }
                 .thenByDescending { it.batteryPercentShare }
                 .thenBy { it.name.lowercase() }
         )
