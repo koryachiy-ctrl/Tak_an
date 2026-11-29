@@ -122,7 +122,6 @@ fun TaskManagerScreen(engine: SystemMonitorEngine, lifecycleOwner: LifecycleOwne
     val scope = rememberCoroutineScope()
 
     var hasUsagePerm by remember { mutableStateOf(engine.hasUsageStatsPermission()) }
-    var hasOverlayPerm by remember { mutableStateOf(Settings.canDrawOverlays(context)) }
     var floatingRunning by remember { mutableStateOf(FloatingMonitorService.isRunning) }
 
     var autoRefresh by remember { mutableStateOf(true) }
@@ -146,16 +145,6 @@ fun TaskManagerScreen(engine: SystemMonitorEngine, lifecycleOwner: LifecycleOwne
         }
     }
 
-    fun closeApp(app: AppTaskInfo) {
-        val ok = engine.closeAppBackground(app.packageName)
-        Toast.makeText(
-            context,
-            if (ok) "Фоновые процессы ${app.name} остановлены" else "Откройте «Инфо» для полной остановки",
-            Toast.LENGTH_SHORT
-        ).show()
-        refreshApps()
-    }
-
     fun openAppInfo(packageName: String) {
         val intent = Intent(
             Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
@@ -164,11 +153,39 @@ fun TaskManagerScreen(engine: SystemMonitorEngine, lifecycleOwner: LifecycleOwne
         context.startActivity(intent)
     }
 
+    fun closeApp(app: AppTaskInfo) {
+        engine.closeAppBackground(app.packageName)
+        apps = apps.map { item ->
+            if (item.packageName == app.packageName) {
+                item.copy(
+                    runState = AppRunState.CLOSED,
+                    cpuLoadScore = 0,
+                    heavyScore = 0
+                )
+            } else {
+                item
+            }
+        }
+        if (app.runState == AppRunState.OPEN) {
+            Toast.makeText(
+                context,
+                "Для полного закрытия активного ${app.name} нажмите «Закрыть/Остановить»",
+                Toast.LENGTH_LONG
+            ).show()
+            openAppInfo(app.packageName)
+        } else {
+            Toast.makeText(
+                context,
+                "${app.name} остановлено",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+    }
+
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 hasUsagePerm = engine.hasUsageStatsPermission()
-                hasOverlayPerm = Settings.canDrawOverlays(context)
                 floatingRunning = FloatingMonitorService.isRunning
                 refreshApps()
             }
@@ -579,25 +596,21 @@ private fun SystemMetricsCard(snapshot: SystemSnapshot) {
                 ) {
                     Icon(Icons.Rounded.Memory, contentDescription = null, modifier = Modifier.size(18.dp))
                     Text(
-                        text = String.format(
-                            Locale.US,
-                            "CPU: %d%% (%d яд. • %d МГц)",
-                            snapshot.cpuPercent.toInt(),
-                            snapshot.cpuCores,
-                            snapshot.cpuFreqMhz
-                        ),
+                        text = "CPU: ${snapshot.cpuLabel} (${snapshot.cpuCores} яд. • ${snapshot.cpuFreqMhz} МГц)",
                         style = MaterialTheme.typography.bodyMedium,
                         fontWeight = FontWeight.SemiBold
                     )
                 }
             }
 
-            LinearProgressIndicator(
-                progress = { (snapshot.cpuPercent / 100f).coerceIn(0f, 1f) },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(6.dp)
-            )
+            if (snapshot.cpuPercent != null) {
+                LinearProgressIndicator(
+                    progress = { (snapshot.cpuPercent / 100f).coerceIn(0f, 1f) },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(6.dp)
+                )
+            }
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -639,9 +652,10 @@ private fun SystemMetricsCard(snapshot: SystemSnapshot) {
                 Text(
                     text = String.format(
                         Locale.US,
-                        "Батарея: %d%% • %.0f мА • %.1f°C%s",
+                        "Батарея: %d%% • %.0f мА (%.1f Вт) • %.1f°C%s",
                         snapshot.batteryLevel,
                         snapshot.batteryCurrentMa,
+                        snapshot.batteryWatts,
                         snapshot.batteryTempC,
                         if (snapshot.isCharging) " • Зарядка" else ""
                     ),
@@ -701,13 +715,19 @@ private fun RecommendationsCard(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
+                        val netStr = if (app.networkMb1h >= 0.1f) {
+                            String.format(Locale.US, " • Сеть %.1f МБ", app.networkMb1h)
+                        } else {
+                            ""
+                        }
                         Text(
                             text = String.format(
                                 Locale.US,
-                                "%s • Нагрузка %d/100 • Батарея %.1f%%",
+                                "%s • Нагрузка %d/100 • Батарея %.1f%%%s",
                                 app.runState.label,
                                 app.heavyScore,
-                                app.batteryPercentShare
+                                app.batteryPercentShare,
+                                netStr
                             ),
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSecondaryContainer
@@ -793,14 +813,22 @@ private fun AppTaskCard(
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
 
+            val ramPart = app.ramMb?.let { String.format(Locale.US, " • ОЗУ: %.0f МБ", it) } ?: ""
+            val netPart = if (app.networkMb1h >= 0.1f) {
+                String.format(Locale.US, " • Сеть(1ч): %.1f МБ", app.networkMb1h)
+            } else {
+                ""
+            }
             Text(
                 text = String.format(
                     Locale.US,
-                    "Батарея: %.1f%% • CPU: %d%% • GPU: %s • Экран: %d мин",
+                    "Доля: %.1f%% • Нагрузка: %d/100%s%s • Экран: %dм (1ч: %dм)",
                     app.batteryPercentShare,
-                    app.cpuLoadScore,
-                    app.gpuLoadLabel,
-                    app.foregroundMinutes
+                    app.heavyScore,
+                    ramPart,
+                    netPart,
+                    app.foregroundMinutes,
+                    app.recentHourMinutes
                 ),
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant

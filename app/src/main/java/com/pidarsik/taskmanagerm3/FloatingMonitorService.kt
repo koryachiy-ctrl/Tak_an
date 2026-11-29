@@ -127,7 +127,7 @@ class FloatingMonitorService : Service() {
 
     private fun showOverlay() {
         val dm = resources.displayMetrics
-        val widthPx = (dm.widthPixels * 0.68f).toInt().coerceIn(dp(220), dp(300))
+        val widthPx = (dm.widthPixels * 0.70f).toInt().coerceIn(dp(230), dp(310))
 
         overlayParams = WindowManager.LayoutParams(
             widthPx,
@@ -247,8 +247,8 @@ class FloatingMonitorService : Service() {
     private fun updateOverlayUi(snap: SystemSnapshot, top3: List<AppTaskInfo>) {
         statsTextView?.text = String.format(
             Locale.US,
-            "CPU %d%% • ОЗУ %.1f/%.1f ГБ • %.1f°C",
-            snap.cpuPercent.toInt(),
+            "CPU %s • ОЗУ %.1f/%.1f ГБ • %.1f°C",
+            snap.cpuLabel,
             snap.ramUsedGb,
             snap.ramTotalGb,
             snap.batteryTempC
@@ -293,13 +293,18 @@ class FloatingMonitorService : Service() {
                 ellipsize = TextUtils.TruncateAt.END
             }
 
+            val netText = if (app.networkMb1h >= 0.1f) {
+                String.format(Locale.US, " • Сеть %.1f МБ", app.networkMb1h)
+            } else {
+                ""
+            }
             val detailTv = TextView(this).apply {
                 text = String.format(
                     Locale.US,
-                    "%s • Батарея %.1f%% • CPU %d%%",
+                    "%s • Доля %.1f%%%s",
                     app.runState.label,
                     app.batteryPercentShare,
-                    app.cpuLoadScore
+                    netText
                 )
                 textSize = 10.5f
                 setTextColor(Color.parseColor("#CBD5E1"))
